@@ -13,7 +13,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from crt_lic import LicenseError, authorize, hardware_code, verify_license
 from crt_lic.__main__ import issue, parse_time
 
-CODE = 'HW1-' + 'A' * 64
+U, B, D, N = [k + c * 64 for k, c in zip('UBDN', 'ABCD')]
+CODE = 'HW2-' + '.'.join([U, B, D, N])
 
 
 class LicenseTests(unittest.TestCase):
@@ -39,7 +40,7 @@ class LicenseTests(unittest.TestCase):
 
     def test_wrong_target(self):
         with self.assertRaisesRegex(LicenseError, 'wrong_hardware'):
-            verify_license(self.doc, self.public, hardware='HW1-' + 'B' * 64)
+            verify_license(self.doc, self.public, hardware=CODE.replace(U, 'U' + 'F' * 64))
         with self.assertRaisesRegex(LicenseError, 'wrong_product'):
             verify_license(self.doc, self.public, product='other')
 
@@ -88,8 +89,44 @@ class LicenseTests(unittest.TestCase):
             code = hardware_code(root)
             self.assertNotEqual(fallback, code)
             (nic / 'address').write_text('02:00:00:00:00:02')
-            self.assertEqual(code, hardware_code(root))
-            self.assertRegex(code, '^HW1-[A-F0-9]{64}$')
+            self.assertNotEqual(code, hardware_code(root))
+            self.assertRegex(code, r'^HW2-U[A-F0-9]{64}\.N[A-F0-9]{64}$')
+            disk = root / 'class/block/sda/device'
+            disk.mkdir(parents=True)
+            (disk / 'serial').write_text('disk-12345')
+            (dmi / 'board_serial').write_text('board-12345')
+            full = hardware_code(root)
+            self.assertEqual([v[0] for v in full[4:].split('.')], list('UBDN'))
+            self.assertNotIn('12345-', full)
+            doc = issue(self.key, **dict(self.args, hardware=full))
+            (disk / 'serial').write_text('disk-54321')
+            verify_license(doc, self.public, hardware=hardware_code(root))
+            (nic / 'address').unlink()
+            with self.assertRaisesRegex(LicenseError, 'wrong_hardware'):
+                verify_license(doc, self.public, hardware=hardware_code(root))
+
+    def test_weighted_match(self):
+        for parts, valid in [([U, B, D], True), ([U, B, N], True), ([U, D, N], True),
+                             ([B, D, N], False), ([U, B], False), ([U], False)]:
+            with self.subTest(parts=parts):
+                current = 'HW2-' + '.'.join(parts)
+                if valid:
+                    verify_license(self.doc, self.public, hardware=current)
+                else:
+                    with self.assertRaisesRegex(LicenseError, 'wrong_hardware'):
+                        verify_license(self.doc, self.public, hardware=current)
+
+    def test_sparse_baseline(self):
+        doc = issue(self.key, **dict(self.args, hardware='HW2-' + U + '.' + N))
+        verify_license(doc, self.public, hardware=CODE)
+        with self.assertRaisesRegex(LicenseError, 'wrong_hardware'):
+            verify_license(doc, self.public, hardware='HW2-' + U)
+
+    def test_reject_weak_or_malformed_binding(self):
+        for code in ['HW1-' + 'A' * 64, 'HW2-' + U, 'HW2-' + U + '.' + U,
+                     'HW2-' + N + '.' + U, CODE + '.', CODE[:-1]]:
+            with self.assertRaises(LicenseError):
+                issue(self.key, **dict(self.args, hardware=code))
 
     def test_cli(self):
         def call(*args, success=True):

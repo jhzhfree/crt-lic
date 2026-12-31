@@ -14,7 +14,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization as pem
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .runtime import MAX_LICENSE, PRODUCT, LicenseError, authorize, canonical, hardware_code, validate, verify_license
+from .runtime import MAX_LICENSE, PRODUCT, LicenseError, authorize, canonical, hardware_code, require_composite, validate, verify_license
 
 
 def password(path, confirm=False):
@@ -53,6 +53,7 @@ def issue(key, *, licensee, hardware, users, resources, expires, features, produ
     claims = dict(version=1, license_id=uuid.uuid4().hex, product=product, licensee=licensee,
                   hardware=hardware, max_users=users, max_resources=resources,
                   issued_at=int(time.time()), expires_at=expires, features=features)
+    require_composite(hardware)
     validate(claims)
     signature = base64.b64encode(key.sign(canonical(claims))).decode('ascii')
     document = canonical(dict(claims=claims, signature=signature)) + b'\n'
@@ -82,7 +83,7 @@ def cli():
         command.add_argument('--users', required=True, type=int)
         command.add_argument('--resources', required=True, type=int)
     sign.add_argument('--licensee', required=True, help='授权客户或组织')
-    sign.add_argument('--hardware', required=True, help='目标主机的 HW1 特征码')
+    sign.add_argument('--hardware', required=True, help='目标主机的 HW2 特征码（至少两类硬件）')
     sign.add_argument('--expires', required=True, help='包含时区的 ISO 8601 时间')
     sign.add_argument('--feature', action='append', required=True, help='功能标识，可重复指定')
     sign.add_argument('--out', required=True, type=Path)
@@ -90,7 +91,9 @@ def cli():
     check.add_argument('--feature', required=True)
     args = parser.parse_args()
     if args.action == 'fingerprint':
-        print(hardware_code())
+        code = hardware_code()
+        require_composite(code)
+        print(code)
     elif args.action == 'keygen':
         if args.private.resolve() == args.public.resolve() or args.public.exists():
             raise ValueError('请为公钥和私钥分别指定未使用的路径')

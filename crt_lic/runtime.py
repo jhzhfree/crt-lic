@@ -23,13 +23,33 @@ def _identifier(path):
         return ''
 
 
+WEIGHTS = {'U': 40, 'B': 25, 'D': 20, 'N': 15}
+
+
+def _disk_serials(sysfs):
+    for disk in (sysfs / 'class/block').glob('*'):
+        if (disk / 'partition').exists() or _identifier(disk / 'removable') == '1':
+            continue
+        serial = _identifier(disk / 'device/serial') or _identifier(disk / 'serial')
+        if not serial and sysfs == Path('/sys'):
+            # SATA/SCSI drives often expose their serial only through udev.
+            dev = _identifier(disk / 'dev')
+            if re.fullmatch(r'\d+:\d+', dev):
+                data = _identifier(Path('/run/udev/data') / ('b' + dev))
+                serial = next((line.partition('=')[2] for line in data.splitlines()
+                               if line.startswith('e:id_serial_short=')), '')
+        if len(serial) >= 4 and len(set(serial)) > 1 and serial not in ('unknown', 'none', 'not specified'):
+            yield serial
+
+
 def hardware_code(sysfs=Path('/sys')):
-    """Prefer SMBIOS product UUID, then board serial, then permanent device MAC."""
+    """Keep independent digests so the verifier can tolerate hardware replacement."""
+    parts = {}
     dmi = sysfs / 'class/dmi/id'
     try:
         uid = uuid.UUID(_identifier(dmi / 'product_uuid'))
         if uid.int not in (0, (1 << 128) - 1):
-            return _code('uuid', uid.hex)
+            parts['U'] = _code('uuid', uid.hex)
     except ValueError:
         pass
     for kind, path in [('board', dmi / 'board_serial'), ('dt', sysfs / 'firmware/devicetree/base/serial-number')]:
@@ -37,7 +57,11 @@ def hardware_code(sysfs=Path('/sys')):
         if (len(serial) >= 5 and len(set(serial)) > 1 and serial not in
                 {'unknown', 'default string', 'not specified', 'not available', 'to be filled by o.e.m.',
                  'system serial number', '0123456789', '123456789', '1234567890'}):
-            return _code(kind, serial)
+            parts['B'] = _code(kind, serial)
+            break
+    disk = min(_disk_serials(sysfs), default=None)
+    if disk:
+        parts['D'] = _code('disk', disk)
     macs = []
     for dev in (sysfs / 'class/net').glob('*'):
         if (dev / 'device').exists() and _identifier(dev / 'addr_assign_type') == '0':
@@ -45,13 +69,48 @@ def hardware_code(sysfs=Path('/sys')):
             if re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', mac) and mac not in ('00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff'):
                 macs.append(mac)
     if macs:
-        return _code('nic', min(macs))
-    raise LicenseError('hardware_unavailable')
+        parts['N'] = _code('nic', min(macs))
+    if not parts:
+        raise LicenseError('hardware_unavailable')
+    return 'HW2-' + '.'.join(k + v for k, v in parts.items())
+
+
+def _parts(code):
+    if not isinstance(code, str) or not code.startswith('HW2-') or len(code) > 267:
+        raise LicenseError('invalid_hardware')
+    tokens = code[4:].split('.')
+    if any(not re.fullmatch('[UBDN][0-9A-F]{64}', token) for token in tokens):
+        raise LicenseError('invalid_hardware')
+    parts = {token[0]: token[1:] for token in tokens}
+    if list(parts) != [k for k in WEIGHTS if k in parts] or len(parts) != len(tokens):
+        raise LicenseError('invalid_hardware')
+    return parts
+
+
+def require_composite(code):
+    if len(_parts(code)) < 2:
+        raise LicenseError('insufficient_hardware')
+
+
+def _matches(bound, current):
+    if bound.startswith('HW1-'):
+        if current == bound:
+            return True
+        if not isinstance(current, str) or not current.startswith('HW2-'):
+            return False
+        # Preserve the original UUID, board/device tree, NIC priority.
+        actual = _parts(current)
+        return bound[4:] == next((actual[k] for k in 'UBN' if k in actual), None)
+    expected = _parts(bound)
+    actual = _parts(current)
+    matched = [k for k in expected if expected[k] == actual.get(k)]
+    total = sum(WEIGHTS[k] for k in expected)
+    return len(matched) >= 2 and 100 * sum(WEIGHTS[k] for k in matched) >= 70 * total
 
 
 def _code(kind, value):
     digest = hashlib.sha256(f'crt-lic:1:{kind}:{value}'.encode('ascii')).hexdigest()
-    return 'HW1-' + digest.upper()
+    return digest.upper()
 
 
 def canonical(claims):
@@ -70,12 +129,13 @@ def validate(claims):
               'issued_at', 'expires_at', 'features'}
     if type(claims) is not dict or set(claims) != fields:
         raise LicenseError('invalid_license')
-    for key in ('product', 'hardware', 'licensee', 'license_id'):
+    for key in ('product', 'licensee', 'license_id'):
         value = claims[key]
         if not isinstance(value, str) or not value.strip() or not value.isprintable() or len(value) > 200:
             raise LicenseError('invalid_' + key)
-    if not re.fullmatch('HW1-[0-9A-F]{64}', claims['hardware']):
-        raise LicenseError('invalid_hardware')
+    hardware = claims['hardware']
+    if not isinstance(hardware, str) or not re.fullmatch('HW1-[0-9A-F]{64}', hardware):
+        require_composite(hardware)
     for key in ('version', 'max_users', 'max_resources', 'issued_at', 'expires_at'):
         if type(claims[key]) is not int or not 0 < claims[key] <= 253402300799:
             raise LicenseError('invalid_' + key)
@@ -118,7 +178,7 @@ def verify_license(document: bytes, public_key: bytes, *, product=PRODUCT, hardw
     validate(claims)
     if claims['product'] != product:
         raise LicenseError('wrong_product')
-    if claims['hardware'] != (hardware_code() if hardware is None else hardware):
+    if not _matches(claims['hardware'], hardware_code() if hardware is None else hardware):
         raise LicenseError('wrong_hardware')
     now = int(time.time())
     if now < claims['issued_at']:
